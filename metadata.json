@@ -1,0 +1,7 @@
+{
+  "name": "Nebula DAW",
+  "description": "A web-based Digital Audio Workstation featuring MIDI sequencing, audio recording, virtual instrument plugins, and AI-powered melody generation.",
+  "requestFramePermissions": [
+    "microphone"
+  ]
+}

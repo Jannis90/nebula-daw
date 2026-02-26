@@ -1,0 +1,581 @@
+import React, { useState, useEffect, useRef } from 'react';
+import { TrackData, TrackType, TransportState, PluginType, Note, WebPlugin, DrumPreset } from './types';
+import { audioEngine } from './services/audioEngine';
+import { Mixer } from './components/Mixer';
+import { PluginRack } from './components/PluginRack';
+import { PianoRoll } from './components/PianoRoll';
+import { 
+  Play, Square, Plus, Mic, Cpu, Disc, Music, Trash2, Piano, Circle, 
+  ChevronDown, Bell, BellOff, PanelBottom, Settings, Maximize, Minimize, Palette, Drum, Cable 
+} from 'lucide-react';
+
+const TRACK_COLORS = ['#ef4444', '#f59e0b', '#10b981', '#3b82f6', '#8b5cf6', '#ec4899', '#06b6d4', '#f43f5e'];
+const PIXELS_PER_BEAT = 40;
+
+const SYNTH_PRESETS: Record<string, Record<string, number>> = {
+  'SuperSaw Lead': { waveform: 0.66, attack: 0.01, decay: 0.1, sustain: 0.6, release: 0.1, cutoff: 0.8, resonance: 0.3, detune: 0.8 },
+  'Deep Moog Bass': { waveform: 0.33, attack: 0.02, decay: 0.2, sustain: 0.4, release: 0.1, cutoff: 0.2, resonance: 0.5, detune: 0.5 },
+  'Dreamy Pad': { waveform: 0.99, attack: 0.4, decay: 0.5, sustain: 0.8, release: 0.6, cutoff: 0.4, resonance: 0.1, detune: 0.6 },
+  'Plucky Sine': { waveform: 0.01, attack: 0.001, decay: 0.15, sustain: 0.0, release: 0.1, cutoff: 0.6, resonance: 0.2, detune: 0.5 },
+  'Acid Squeltch': { waveform: 0.33, attack: 0.01, decay: 0.1, sustain: 0.3, release: 0.1, cutoff: 0.3, resonance: 0.9, detune: 0.5 },
+  'Electric Piano': { waveform: 0.0, attack: 0.01, decay: 0.4, sustain: 0.2, release: 0.4, cutoff: 0.5, resonance: 0.1, detune: 0.5 },
+  'Retro Square': { waveform: 0.33, attack: 0.01, decay: 0.1, sustain: 0.7, release: 0.1, cutoff: 0.9, resonance: 0.0, detune: 0.5 }
+};
+
+const DRUM_PRESETS = [
+  { name: 'Electronic', value: 0 },
+  { name: 'Analog', value: 1 },
+  { name: 'Lo-Fi', value: 2 }
+];
+
+const App: React.FC = () => {
+  const [tracks, setTracks] = useState<TrackData[]>([]);
+  const [selectedTrackId, setSelectedTrackId] = useState<string | null>(null);
+  const [isMixerOpen, setIsMixerOpen] = useState(true);
+  const [totalBeats, setTotalBeats] = useState(64);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [midiConnected, setMidiConnected] = useState(false);
+  const [transport, setTransport] = useState<TransportState & { isRecording: boolean; isMetronomeEnabled: boolean }>({
+    isPlaying: false,
+    isRecording: false,
+    isMetronomeEnabled: false,
+    bpm: 120,
+    currentTime: 0,
+    currentBeat: 0,
+    timeSignature: { numerator: 4, denominator: 4 }
+  });
+
+  const [midiDevices, setMidiDevices] = useState<MIDIInput[]>([]);
+  const [selectedMidiDeviceId, setSelectedMidiDeviceId] = useState<string>('all');
+  const [isMidiMenuOpen, setIsMidiMenuOpen] = useState(false);
+
+  const requestRef = useRef<number>(null);
+  const startTimeRef = useRef<number>(0);
+  const lastMetronomeBeat = useRef<number>(-1);
+  const isDraggingPlayhead = useRef<boolean>(false);
+  const rulerRef = useRef<HTMLDivElement>(null);
+  
+  const selectedTrackIdRef = useRef<string | null>(null);
+  const tracksRef = useRef<TrackData[]>([]);
+  const transportRef = useRef(transport);
+  
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
+
+  useEffect(() => { selectedTrackIdRef.current = selectedTrackId; }, [selectedTrackId]);
+  useEffect(() => { tracksRef.current = tracks; transportRef.current = transport; }, [tracks, transport]);
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement;
+      if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA') return;
+      if (e.code === 'Space') { e.preventDefault(); handlePlay(); }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, []);
+
+  useEffect(() => {
+    const handleMidiAccess = async () => {
+      try {
+        const midiAccess = await navigator.requestMIDIAccess();
+        const updateDevices = () => {
+          const inputs = Array.from(midiAccess.inputs.values());
+          setMidiDevices(inputs);
+          setMidiConnected(inputs.length > 0);
+          inputs.forEach(input => {
+            input.onmidimessage = (msg) => handleGlobalMIDIMessage(msg, input.id);
+          });
+        };
+        midiAccess.onstatechange = updateDevices;
+        updateDevices();
+      } catch (err) { console.warn('MIDI Access Denied or Not Supported'); }
+    };
+    handleMidiAccess();
+
+    function handleGlobalMIDIMessage(message: any, deviceId: string) {
+      if (selectedMidiDeviceId !== 'all' && selectedMidiDeviceId !== deviceId) return;
+      const [status, data1, data2] = message.data;
+      const command = status & 0xf0;
+      const channel = status & 0x0f; // 0-15 (corresponding to MIDI Ch 1-16)
+      
+      // Determine target tracks logic (Reused for Note, Pitch Bend, Mod Wheel)
+      const getTargetTracks = () => {
+          let targets = tracksRef.current.filter(t => t.isRecording);
+          if (targets.length === 0 && selectedTrackIdRef.current) {
+              const selected = tracksRef.current.find(t => t.id === selectedTrackIdRef.current);
+              if (selected) targets = [selected];
+          }
+          return targets.filter(t => !t.muted);
+      };
+
+      // -- Control Change Messages (Transport & Mixing) --
+      if (command === 0xB0) { 
+          // Transport (Standard CCs or Oxygen Pro specific)
+          if (data1 === 117) { if (data2 > 64) handlePlay(); return; } // Play
+          if (data1 === 116) { if (data2 > 64) handleStop(); return; } // Stop
+          if (data1 === 118) { if (data2 > 64) setTransport(t => ({...t, isRecording: !t.isRecording})); return; } // Rec
+          if (data1 === 113) { if (data2 > 64) {/* Loop toggle */}; return; } // Loop
+
+          // Modulation Wheel (CC 1)
+          if (data1 === 1) {
+              const targets = getTargetTracks();
+              targets.forEach(t => {
+                  // Apply similar channel filtering if needed, generally mod wheel applies to keys
+                  if (t.type !== TrackType.DRUM) {
+                      audioEngine.setTrackModulation(t.id, data2 / 127);
+                  }
+              });
+              return;
+          }
+
+          // Faders (Oxygen Pro Mini: CC 12-15 or CC 7 on channels)
+          if (data1 >= 12 && data1 <= 15) {
+              const trackIndex = data1 - 12;
+              const track = tracksRef.current[trackIndex];
+              if (track) updateTrack(track.id, { volume: data2 / 127 });
+              return;
+          }
+          // Fallback Faders (CC 7 Channel 1-4)
+          if (data1 === 7 && channel < 4) {
+              const track = tracksRef.current[channel];
+              if (track) updateTrack(track.id, { volume: data2 / 127 });
+              return;
+          }
+
+          // Knobs (Oxygen Pro Mini: CC 22-25)
+          if (data1 >= 22 && data1 <= 25) {
+              const trackIndex = data1 - 22;
+              const track = tracksRef.current[trackIndex];
+              if (track) updateTrack(track.id, { pan: (data2 - 64) / 64 });
+              return;
+          }
+          // Fallback Knobs (CC 10 Channel 1-4)
+          if (data1 === 10 && channel < 4) {
+              const track = tracksRef.current[channel];
+              if (track) updateTrack(track.id, { pan: (data2 - 64) / 64 });
+              return;
+          }
+      }
+
+      // -- Pitch Bend --
+      if (command === 0xE0) {
+          const lsb = data1;
+          const msb = data2;
+          const value = ((msb << 7) + lsb); // 14-bit value 0-16383
+          const normalized = (value - 8192) / 8192; // -1 to 1
+          
+          const targets = getTargetTracks();
+          targets.forEach(t => {
+              if (t.type !== TrackType.DRUM) {
+                  audioEngine.setTrackPitchBend(t.id, normalized);
+              }
+          });
+          return;
+      }
+
+      // -- Note On / Note Off Logic --
+      const targetTracks = getTargetTracks();
+
+      targetTracks.forEach(track => {
+          // INTELLIGENT CHANNEL FILTERING (Keys vs Pads)
+          const isDrumChannel = (channel === 9); // MIDI Ch 10 (0-indexed 9)
+          
+          if (track.type === TrackType.DRUM) {
+              if (!isDrumChannel) return; // Prevent keys (Ch1) from playing drums
+          } else {
+              if (isDrumChannel) return; // Prevent pads (Ch10) from playing synth
+          }
+
+          if (command === 144 && data2 > 0) {
+              audioEngine.triggerAttack(track.id, data1, data2);
+          } else if (command === 128 || (command === 144 && data2 === 0)) {
+              audioEngine.triggerRelease(track.id, data1);
+          }
+      });
+    }
+  }, [selectedMidiDeviceId]);
+
+  const addTrack = (type: TrackType) => {
+    const id = crypto.randomUUID();
+    const isInstrument = type === TrackType.INSTRUMENT;
+    const isDrum = type === TrackType.DRUM;
+    
+    let initialPlugins: WebPlugin[] = [];
+    
+    if (isInstrument) {
+      initialPlugins = [{
+        id: crypto.randomUUID(),
+        name: 'NebulaSynth',
+        type: PluginType.INSTRUMENT,
+        active: true,
+        params: SYNTH_PRESETS['SuperSaw Lead']
+      }];
+    } else if (isDrum) {
+      initialPlugins = [{
+        id: crypto.randomUUID(),
+        name: 'DrumMachine',
+        type: PluginType.INSTRUMENT,
+        active: true,
+        params: { preset: 0 }
+      }];
+    }
+
+    const newTrack: TrackData = {
+      id,
+      name: isDrum ? 'Drum Machine' : `${isInstrument ? 'Synth' : type} ${tracks.length + 1}`,
+      type,
+      volume: 0.8,
+      pan: 0,
+      muted: false,
+      solo: false,
+      color: TRACK_COLORS[tracks.length % TRACK_COLORS.length],
+      clips: [],
+      midiNotes: [],
+      plugins: initialPlugins,
+      isRecording: false,
+      eq: { low: 0, mid: 0, high: 0 }
+    };
+    
+    audioEngine.createTrack(id);
+    if (initialPlugins.length > 0) audioEngine.applyPlugins(id, initialPlugins);
+    setTracks(prev => [...prev, newTrack]);
+    setSelectedTrackId(id);
+  };
+
+  const updateTrack = (id: string, updates: Partial<TrackData>) => {
+    setTracks(prev => prev.map(t => {
+      if (t.id !== id) return t;
+      if (updates.volume !== undefined) audioEngine.setTrackVolume(id, updates.volume);
+      if (updates.pan !== undefined) audioEngine.setTrackPan(id, updates.pan);
+      if (updates.eq !== undefined) {
+         const eq = { ...t.eq, ...updates.eq };
+         audioEngine.setTrackEQ(id, eq.low, eq.mid, eq.high);
+      }
+      if (updates.plugins !== undefined) audioEngine.applyPlugins(id, updates.plugins);
+      return { ...t, ...updates };
+    }));
+  };
+
+  const cycleTrackColor = (id: string) => {
+    const track = tracks.find(t => t.id === id);
+    if (!track) return;
+    const currentIndex = TRACK_COLORS.indexOf(track.color);
+    const nextIndex = (currentIndex + 1) % TRACK_COLORS.length;
+    updateTrack(id, { color: TRACK_COLORS[nextIndex] });
+  };
+
+  const handleApplyPreset = (trackId: string, presetName: string) => {
+    const track = tracks.find(t => t.id === trackId);
+    if (!track) return;
+    const newPlugins = track.plugins.map(p => {
+      if (p.name === 'NebulaSynth') return { ...p, params: SYNTH_PRESETS[presetName] };
+      return p;
+    });
+    updateTrack(trackId, { plugins: newPlugins });
+  };
+
+  const handleApplyDrumPreset = (trackId: string, presetVal: number) => {
+    const track = tracks.find(t => t.id === trackId);
+    if (!track) return;
+    const newPlugins = track.plugins.map(p => {
+      if (p.name === 'DrumMachine') return { ...p, params: { ...p.params, preset: presetVal } };
+      return p;
+    });
+    updateTrack(trackId, { plugins: newPlugins });
+  };
+
+  const removeTrack = (id: string) => {
+    audioEngine.deleteTrack(id);
+    setTracks(prev => prev.filter(t => t.id !== id));
+    if (selectedTrackId === id) setSelectedTrackId(null);
+  };
+
+  const animate = (time: number) => {
+    if (transportRef.current.isPlaying) {
+      const audioTime = audioEngine.ctx.currentTime;
+      const secondsPerBeat = 60 / transportRef.current.bpm;
+      const beat = (audioTime - startTimeRef.current) / secondsPerBeat;
+      setTransport(prev => ({ ...prev, currentTime: audioTime, currentBeat: beat }));
+      const currentIntBeat = Math.floor(beat);
+      if (transportRef.current.isMetronomeEnabled && currentIntBeat > lastMetronomeBeat.current) {
+         audioEngine.playClick(currentIntBeat % transportRef.current.timeSignature.numerator === 0);
+         lastMetronomeBeat.current = currentIntBeat;
+      }
+      if (beat > totalBeats) handleStop();
+    }
+    requestRef.current = requestAnimationFrame(animate);
+  };
+
+  useEffect(() => {
+    if (transport.isPlaying) {
+      startTimeRef.current = audioEngine.ctx.currentTime - (transport.currentBeat * (60 / transport.bpm));
+      lastMetronomeBeat.current = Math.floor(transport.currentBeat) - 1;
+      requestRef.current = requestAnimationFrame(animate);
+    } else { if (requestRef.current) cancelAnimationFrame(requestRef.current); }
+    return () => { if (requestRef.current) cancelAnimationFrame(requestRef.current); };
+  }, [transport.isPlaying, totalBeats]); 
+
+  const handlePlay = async () => {
+    await audioEngine.resume();
+    const isCurrentlyPlaying = transportRef.current.isPlaying;
+    if (!isCurrentlyPlaying) {
+        const startBeat = transportRef.current.currentBeat;
+        const secondsPerBeat = 60 / transportRef.current.bpm;
+        tracksRef.current.forEach(track => {
+            if ((track.type === TrackType.MIDI || track.type === TrackType.INSTRUMENT || track.type === TrackType.DRUM) && !track.muted) {
+                track.midiNotes.forEach(note => {
+                    if (note.startTime >= startBeat) audioEngine.playNote(track.id, note, transportRef.current.bpm, startBeat * secondsPerBeat); 
+                });
+            }
+        });
+        setTransport(prev => ({ ...prev, isPlaying: true }));
+    } else {
+        audioEngine.stopAll();
+        setTransport(prev => ({ ...prev, isPlaying: false }));
+    }
+  };
+
+  const handleStop = () => {
+    audioEngine.stopAll();
+    setTransport(prev => ({ ...prev, isPlaying: false, currentBeat: 0 }));
+    lastMetronomeBeat.current = -1;
+  };
+
+  const jumpToBar = (bar: number) => {
+    const barNum = Math.max(1, bar);
+    const targetBeat = (barNum - 1) * transport.timeSignature.numerator;
+    if (targetBeat + transport.timeSignature.numerator > totalBeats) {
+      setTotalBeats(targetBeat + transport.timeSignature.numerator + 32);
+    }
+    setTransport(prev => ({ ...prev, currentBeat: targetBeat }));
+  };
+
+  const toggleFullscreen = () => {
+    if (!document.fullscreenElement) {
+      document.documentElement.requestFullscreen().then(() => setIsFullscreen(true));
+    } else {
+      document.exitFullscreen().then(() => setIsFullscreen(false));
+    }
+  };
+
+  const handleRulerMouseDown = (e: React.MouseEvent) => {
+    isDraggingPlayhead.current = true;
+    updateSeekFromMouseEvent(e);
+    window.addEventListener('mousemove', handleGlobalMouseMove);
+    window.addEventListener('mouseup', handleGlobalMouseUp);
+  };
+  const handleGlobalMouseMove = (e: MouseEvent) => { if (isDraggingPlayhead.current) updateSeekFromMouseEvent(e); };
+  const handleGlobalMouseUp = () => {
+    isDraggingPlayhead.current = false;
+    window.removeEventListener('mousemove', handleGlobalMouseMove);
+    window.removeEventListener('mouseup', handleGlobalMouseUp);
+  };
+  const updateSeekFromMouseEvent = (e: React.MouseEvent | MouseEvent) => {
+    if (!rulerRef.current) return;
+    const rect = rulerRef.current.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    let beat = x / PIXELS_PER_BEAT;
+    beat = Math.max(0, Math.min(totalBeats, beat));
+    setTransport(prev => ({ ...prev, currentBeat: beat }));
+  };
+
+  const addPlugin = (trackId: string, name: string, type: PluginType) => {
+    const track = tracks.find(t => t.id === trackId);
+    if (!track) return;
+    const newPlugin: WebPlugin = { id: crypto.randomUUID(), name, type, active: true, params: { amount: 0.5, mix: 0.5, time: 0.3, feedback: 0.4 } };
+    updateTrack(trackId, { plugins: [...track.plugins, newPlugin] });
+  };
+  const updatePlugin = (trackId: string, pluginId: string, updates: Partial<WebPlugin>) => {
+      const track = tracks.find(t => t.id === trackId);
+      if (!track) return;
+      const newPlugins = track.plugins.map(p => p.id === pluginId ? { ...p, ...updates } : p);
+      updateTrack(trackId, { plugins: newPlugins });
+  };
+  const removePlugin = (trackId: string, pluginId: string) => {
+      const track = tracks.find(t => t.id === trackId);
+      if (!track) return;
+      updateTrack(trackId, { plugins: track.plugins.filter(p => p.id !== pluginId) });
+  };
+
+  const selectedTrack = tracks.find(t => t.id === selectedTrackId);
+  const currentBar = Math.floor(transport.currentBeat / transport.timeSignature.numerator) + 1;
+  const currentBeatInBar = Math.floor(transport.currentBeat % transport.timeSignature.numerator) + 1;
+
+  return (
+    <div className="flex flex-col h-screen bg-daw-bg text-daw-text font-sans">
+      <div className="h-14 border-b border-daw-border bg-daw-panel flex items-center px-4 justify-between shrink-0 shadow-lg z-50">
+        <div className="flex items-center gap-4">
+          <div className="font-mono text-xl font-bold text-daw-accent tracking-tighter">NEBULA<span className="text-white">DAW</span></div>
+          <div className="w-px h-6 bg-daw-border mx-2"></div>
+          <div className="flex items-center gap-1 bg-daw-surface p-1 rounded-full border border-daw-border shadow-inner">
+            <button onClick={handlePlay} className={`p-2 rounded-full hover:bg-daw-surface transition-all ${transport.isPlaying ? 'text-daw-success bg-daw-success/10' : 'text-daw-muted'}`}>
+              {transport.isPlaying ? <Square fill="currentColor" size={18} /> : <Play fill="currentColor" size={18} />}
+            </button>
+            <button onClick={handleStop} className="p-2 rounded-full hover:bg-daw-surface transition-all text-daw-muted hover:text-white"><Square size={18} /></button>
+            <button onClick={() => setTransport(prev => ({ ...prev, isRecording: !prev.isRecording }))} className={`p-2 rounded-full transition-all ${transport.isRecording ? 'text-daw-danger bg-daw-danger/10 animate-pulse' : 'text-daw-muted hover:text-daw-danger'}`}>
+              <Circle fill={transport.isRecording ? "currentColor" : "none"} size={18} />
+            </button>
+            <button onClick={() => setTransport(prev => ({ ...prev, isMetronomeEnabled: !prev.isMetronomeEnabled }))} className={`p-2 rounded-full transition-all ${transport.isMetronomeEnabled ? 'text-daw-warning bg-daw-warning/10' : 'text-daw-muted hover:text-daw-warning'}`}>
+              {transport.isMetronomeEnabled ? <Bell size={18} /> : <BellOff size={18} />}
+            </button>
+          </div>
+          <div className="flex gap-2">
+            <div className="flex flex-col items-center bg-daw-bg px-2 py-1 rounded border border-daw-border min-w-[50px]">
+               <span className="text-[9px] text-daw-muted font-mono uppercase">BPM</span>
+               <input type="number" className="bg-transparent w-full text-center text-xs font-bold focus:outline-none" value={transport.bpm} onChange={(e) => setTransport({...transport, bpm: parseInt(e.target.value) || 120})} />
+            </div>
+            <div className="flex items-center bg-daw-bg px-2 py-1 rounded border border-daw-border min-w-[60px] gap-1">
+               <input type="number" className="bg-transparent w-6 text-center text-xs font-bold focus:outline-none text-daw-accent" value={transport.timeSignature.numerator} onChange={(e) => setTransport({...transport, timeSignature: { ...transport.timeSignature, numerator: Math.max(1, parseInt(e.target.value) || 4) }})} />
+               <span className="text-daw-muted">/</span>
+               <span className="text-xs font-bold">{transport.timeSignature.denominator}</span>
+            </div>
+          </div>
+          <div className="flex items-center bg-daw-bg px-3 py-1 rounded border border-daw-border min-w-[100px] gap-1 group">
+            <input type="number" className="w-10 bg-transparent text-center text-lg font-mono font-bold text-daw-accent focus:outline-none hover:bg-daw-surface rounded" value={currentBar} onChange={(e) => jumpToBar(parseInt(e.target.value) || 1)} />
+            <span className="text-lg text-daw-muted font-mono">:</span>
+            <span className="text-lg text-white font-mono">{currentBeatInBar}</span>
+          </div>
+          <button onClick={() => setIsMixerOpen(!isMixerOpen)} className={`p-2 rounded-lg transition-all border ${isMixerOpen ? 'bg-daw-accent/20 border-daw-accent text-daw-accent' : 'border-daw-border text-daw-muted hover:bg-daw-surface'}`} title="Toggle Mixer"><PanelBottom size={18} /></button>
+        </div>
+        <div className="flex gap-2 items-center">
+          {midiConnected && <div className="text-[10px] text-daw-success font-mono flex items-center gap-1"><Cable size={10}/> MIDI</div>}
+          <button onClick={toggleFullscreen} className="p-2 rounded-lg hover:bg-daw-surface text-daw-muted transition-all border border-daw-border" title="Toggle Fullscreen">
+            {isFullscreen ? <Minimize size={18} /> : <Maximize size={18} />}
+          </button>
+        </div>
+      </div>
+
+      <div className="flex-1 flex overflow-hidden">
+        <div className="w-72 bg-daw-panel border-r border-daw-border flex flex-col shrink-0 shadow-2xl z-10">
+           <div className="p-3 border-b border-daw-border flex flex-col gap-2">
+             <span className="text-[10px] font-bold text-daw-muted uppercase tracking-widest">Add Tracks</span>
+             <div className="flex gap-1 justify-between">
+               <button onClick={() => addTrack(TrackType.AUDIO)} className="flex-1 py-1.5 px-2 bg-daw-surface hover:bg-daw-border rounded text-[10px] flex items-center justify-center gap-1 font-bold transition-all"><Mic size={12}/> Audio</button>
+               <button onClick={() => addTrack(TrackType.MIDI)} className="flex-1 py-1.5 px-2 bg-daw-surface hover:bg-daw-border rounded text-[10px] flex items-center justify-center gap-1 font-bold transition-all"><Plus size={12}/> MIDI</button>
+               <button onClick={() => addTrack(TrackType.INSTRUMENT)} className="flex-1 py-1.5 px-2 bg-daw-surface hover:bg-daw-border rounded text-[10px] flex items-center justify-center gap-1 font-bold transition-all"><Piano size={12}/> Inst</button>
+               <button onClick={() => addTrack(TrackType.DRUM)} className="flex-1 py-1.5 px-2 bg-daw-surface hover:bg-daw-border rounded text-[10px] flex items-center justify-center gap-1 font-bold transition-all"><Drum size={12}/> Drums</button>
+             </div>
+           </div>
+           
+           <div className="flex-1 overflow-y-auto custom-scrollbar">
+             {tracks.map(track => (
+               <div key={track.id} onClick={() => setSelectedTrackId(track.id)} className={`p-3 border-b border-daw-border cursor-pointer transition-all relative flex flex-col gap-2 group ${selectedTrackId === track.id ? 'bg-daw-surface' : 'hover:bg-daw-surface/40'}`}>
+                 <div 
+                   className="absolute left-0 top-0 bottom-0 w-1.5 transition-all" 
+                   style={{ backgroundColor: track.color }}
+                 ></div>
+                 <div className="flex items-center justify-between pl-2 gap-2">
+                    <input 
+                      type="text"
+                      className="bg-transparent border-none font-bold text-sm truncate flex-1 focus:ring-1 focus:ring-daw-accent rounded px-1 outline-none transition-all"
+                      value={track.name}
+                      onClick={(e) => e.stopPropagation()}
+                      onChange={(e) => updateTrack(track.id, { name: e.target.value })}
+                    />
+                    <div className="flex gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+                      <button 
+                        onClick={(e) => { e.stopPropagation(); cycleTrackColor(track.id); }} 
+                        className="text-daw-muted hover:text-white p-1"
+                        title="Change Track Color"
+                      >
+                        <Palette size={14} />
+                      </button>
+                      <button onClick={(e) => { e.stopPropagation(); removeTrack(track.id); }} className="text-daw-muted hover:text-daw-danger p-1"><Trash2 size={14} /></button>
+                    </div>
+                 </div>
+                 
+                 {track.type === TrackType.INSTRUMENT && (
+                   <div className="pl-2 relative">
+                     <select 
+                       className="w-full bg-daw-bg border border-daw-border text-[10px] text-daw-accent rounded px-1.5 py-1 focus:outline-none focus:border-daw-accent font-bold"
+                       value={Object.keys(SYNTH_PRESETS).find(key => JSON.stringify(SYNTH_PRESETS[key]) === JSON.stringify(track.plugins.find(p => p.name === 'NebulaSynth')?.params)) || ''}
+                       onChange={(e) => handleApplyPreset(track.id, e.target.value)}
+                       onClick={(e) => e.stopPropagation()}
+                     >
+                        <option value="" disabled>Select Preset...</option>
+                        {Object.keys(SYNTH_PRESETS).map(name => (
+                          <option key={name} value={name}>{name}</option>
+                        ))}
+                     </select>
+                   </div>
+                 )}
+
+                 {track.type === TrackType.DRUM && (
+                     <div className="pl-2 relative">
+                        <select
+                          className="w-full bg-daw-bg border border-daw-border text-[10px] text-daw-accent rounded px-1.5 py-1 focus:outline-none focus:border-daw-accent font-bold"
+                          value={track.plugins.find(p => p.name === 'DrumMachine')?.params['preset'] || 0}
+                          onChange={(e) => handleApplyDrumPreset(track.id, parseInt(e.target.value))}
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                            {DRUM_PRESETS.map(p => (
+                                <option key={p.value} value={p.value}>{p.name} Kit</option>
+                            ))}
+                        </select>
+                     </div>
+                 )}
+
+                 <div className="grid grid-cols-4 gap-1 pl-2 mt-1">
+                    <button onClick={(e) => { e.stopPropagation(); updateTrack(track.id, { muted: !track.muted }); }} className={`text-[9px] font-bold border rounded py-0.5 ${track.muted ? 'bg-daw-warning border-daw-warning text-black' : 'border-daw-border text-daw-muted'}`}>M</button>
+                    <button onClick={(e) => { e.stopPropagation(); updateTrack(track.id, { solo: !track.solo }); }} className={`text-[9px] font-bold border rounded py-0.5 ${track.solo ? 'bg-daw-accent border-daw-accent text-white' : 'border-daw-border text-daw-muted'}`}>S</button>
+                    <button onClick={(e) => { e.stopPropagation(); updateTrack(track.id, { isRecording: !track.isRecording }); }} className={`text-[9px] font-bold border rounded py-0.5 col-span-2 ${track.isRecording ? 'bg-daw-danger border-daw-danger text-white animate-pulse' : 'border-daw-border text-daw-muted'}`}>REC</button>
+                 </div>
+               </div>
+             ))}
+           </div>
+        </div>
+
+        <div className="flex-1 bg-daw-bg flex flex-col relative overflow-hidden">
+          <div className="flex-1 overflow-auto relative custom-scrollbar">
+             <div style={{ minWidth: totalBeats * PIXELS_PER_BEAT, minHeight: '100%' }} className="relative">
+                <div ref={rulerRef} className="h-8 bg-daw-bg border-b border-daw-border sticky top-0 z-20 flex cursor-ew-resize" onMouseDown={handleRulerMouseDown}>
+                    {Array.from({ length: totalBeats }).map((_, i) => (
+                      <div key={i} className={`border-r border-daw-border/30 text-[9px] text-daw-muted pl-1 pt-1 select-none pointer-events-none ${i % transport.timeSignature.numerator === 0 ? 'bg-daw-surface/10' : ''}`} style={{ width: PIXELS_PER_BEAT }}>
+                        {i % transport.timeSignature.numerator === 0 ? Math.floor(i / transport.timeSignature.numerator) + 1 : ''}
+                      </div>
+                    ))}
+                    <div className="absolute top-0 bottom-0 w-px bg-red-500 z-30 pointer-events-none" style={{ left: transport.currentBeat * PIXELS_PER_BEAT }}>
+                        <div className="w-3 h-3 -ml-1.5 bg-red-500 rotate-45 transform origin-center -mt-1.5 shadow-lg shadow-red-500/50"></div>
+                    </div>
+                </div>
+                <div className="p-4 relative min-h-[500px]">
+                   {selectedTrack ? (
+                     <div className="space-y-4">
+                        <div className="flex justify-between items-center mb-2">
+                           <h2 className="text-lg font-bold flex items-center gap-2"><span style={{color: selectedTrack.color}}>●</span> {selectedTrack.name}</h2>
+                        </div>
+                        {(selectedTrack.type === TrackType.MIDI || selectedTrack.type === TrackType.INSTRUMENT || selectedTrack.type === TrackType.DRUM) ? (
+                          <PianoRoll notes={selectedTrack.midiNotes} pixelsPerBeat={PIXELS_PER_BEAT} lengthInBeats={totalBeats} />
+                        ) : (
+                          <div className="h-48 bg-daw-surface border border-daw-border border-dashed rounded flex flex-col items-center justify-center text-daw-muted p-2" style={{ width: totalBeats * PIXELS_PER_BEAT }}>
+                             <Mic size={24} className="mb-2 opacity-50" />
+                             <span className="text-[10px]">Audio Track View</span>
+                          </div>
+                        )}
+                        <div className="mt-8 sticky left-4">
+                           <div className="flex items-center gap-2 mb-2 text-daw-muted text-xs uppercase font-bold tracking-wider"><Cpu size={14} /> Module Rack</div>
+                           <div className="h-48 bg-daw-panel border border-daw-border rounded max-w-[1000px]">
+                              <PluginRack plugins={selectedTrack.plugins} onUpdatePlugin={(pid, up) => updatePlugin(selectedTrack.id, pid, up)} onRemovePlugin={(pid) => removePlugin(selectedTrack.id, pid)} onAddPlugin={(name, type) => addPlugin(selectedTrack.id, name, type)} />
+                           </div>
+                        </div>
+                     </div>
+                   ) : (<div className="h-64 flex items-center justify-center text-daw-muted flex-col gap-2"><Music size={48} className="opacity-20" /><p className="text-sm">Select a track to edit</p></div>)}
+                </div>
+             </div>
+          </div>
+        </div>
+      </div>
+
+      <div className={`border-t border-daw-border bg-daw-panel flex flex-col shrink-0 z-40 transition-all duration-300 ease-in-out ${isMixerOpen ? 'h-[320px]' : 'h-0 opacity-0 overflow-hidden'}`}>
+         <div className="h-6 bg-daw-surface border-b border-daw-border px-2 flex items-center justify-between text-[10px] text-daw-muted uppercase tracking-wider">
+            <span>Mixer Console</span>
+            <button onClick={() => setIsMixerOpen(false)} className="hover:text-white">Close</button>
+         </div>
+         <Mixer tracks={tracks} onUpdateTrack={updateTrack} />
+      </div>
+    </div>
+  );
+};
+
+export default App;
